@@ -6,6 +6,9 @@ POST /minify         compact a JSON value
 POST /to-typescript  generate a TypeScript interface from an example value
 POST /to-python      generate a Python dataclass from an example value
 POST /diff           recursive path-by-path diff of two JSON values
+POST /flatten        flatten nested objects/arrays into one-level paths
+POST /unflatten      rebuild a nested value from flattened paths
+POST /paths          list every key path in a value
 
 No LLM, no API key — fully deterministic. Built with FastAPI; runtime
 dependencies are only fastapi + uvicorn.
@@ -87,6 +90,25 @@ class TypeGenResponse(BaseModel):
 class DiffRequest(BaseModel):
     a: Any
     b: Any
+
+
+class FlattenRequest(BaseModel):
+    value: Any
+    separator: str = "."
+
+
+class FlatRequest(BaseModel):
+    value: Any
+    separator: str = "."
+
+
+class FlattenResponse(BaseModel):
+    result: Any
+
+
+class PathsResponse(BaseModel):
+    paths: List[str]
+    count: int
 
 
 class DiffItem(BaseModel):
@@ -243,6 +265,79 @@ def diff_values(a: Any, b: Any, path: str, out: List[DiffItem]) -> None:
         out.append(DiffItem(path=path or "$", before=a, after=b))
 
 
+# ---------------------------------------------------------------- flatten / paths
+def flatten_value(value: Any, sep: str, prefix: str, out: dict) -> None:
+    if isinstance(value, dict) and value:
+        for key, val in value.items():
+            child = f"{prefix}{sep}{key}" if prefix else str(key)
+            flatten_value(val, sep, child, out)
+    elif isinstance(value, list) and value:
+        for idx, val in enumerate(value):
+            flatten_value(val, sep, f"{prefix}[{idx}]", out)
+    else:
+        out[prefix] = value
+
+
+def collect_paths(value: Any, prefix: str, out: List[str]) -> None:
+    if isinstance(value, dict):
+        for key, val in value.items():
+            child = f"{prefix}.{key}" if prefix else str(key)
+            out.append(child)
+            collect_paths(val, child, out)
+    elif isinstance(value, list):
+        for idx, val in enumerate(value):
+            child = f"{prefix}[{idx}]"
+            out.append(child)
+            collect_paths(val, child, out)
+
+
+_SEGMENT_RE = re.compile(r"^([^\[\]]*)((?:\[\d+\])*)$")
+
+
+def parse_flat_path(path: str, sep: str):
+    """'a.b[0].c' -> ['a', 'b', 0, 'c']"""
+    parts = []
+    for segment in path.split(sep):
+        m = _SEGMENT_RE.match(segment)
+        if not m:
+            raise ValueError(f"malformed path segment '{segment}'")
+        name, brackets = m.groups()
+        if name:
+            parts.append(name)
+        for idx in re.findall(r"\[(\d+)\]", brackets):
+            parts.append(int(idx))
+        if not name and not brackets:
+            raise ValueError(f"empty path segment in '{path}'")
+    return parts
+
+
+def assign_path(root: dict, parts: list, value: Any) -> None:
+    current = root
+    for i, part in enumerate(parts):
+        last = i == len(parts) - 1
+        nxt = parts[i + 1] if not last else None
+        if isinstance(part, int):
+            if not isinstance(current, list):
+                raise ValueError("path expects a list where a value already exists")
+            while len(current) <= part:
+                current.append(None)
+            if last:
+                current[part] = value
+            else:
+                if current[part] is None:
+                    current[part] = [] if isinstance(nxt, int) else {}
+                current = current[part]
+        else:
+            if not isinstance(current, dict):
+                raise ValueError("path expects an object where a value already exists")
+            if last:
+                current[part] = value
+            else:
+                if part not in current or current[part] is None:
+                    current[part] = [] if isinstance(nxt, int) else {}
+                current = current[part]
+
+
 # ---------------------------------------------------------------- routes
 @app.get("/")
 def root():
@@ -258,6 +353,9 @@ def root():
             "POST /to-typescript": "TypeScript interface from example {value, name?}",
             "POST /to-python": "Python dataclass from example {value, name?}",
             "POST /diff": "Recursive diff {a, b}",
+            "POST /flatten": "Flatten nested value into one-level paths {value, separator?}",
+            "POST /unflatten": "Rebuild a nested value from flattened paths {value, separator?}",
+            "POST /paths": "List every key path in a value {value}",
         },
     }
 
@@ -304,3 +402,38 @@ def diff(payload: DiffRequest):
     out: List[DiffItem] = []
     diff_values(payload.a, payload.b, "", out)
     return DiffResponse(differences=out, count=len(out))
+
+
+@app.post("/flatten")
+def flatten(payload: FlattenRequest):
+    if not isinstance(payload.value, (dict, list)):
+        return error_response(400, "value must be a JSON object or array to flatten")
+    if len(payload.separator) != 1:
+        return error_response(400, "separator must be a single character")
+    out: dict = {}
+    flatten_value(payload.value, payload.separator, "", out)
+    return FlattenResponse(result=out)
+
+
+@app.post("/unflatten")
+def unflatten(payload: FlatRequest):
+    if not isinstance(payload.value, dict):
+        return error_response(400, "value must be a flat JSON object of path -> value")
+    if len(payload.separator) != 1:
+        return error_response(400, "separator must be a single character")
+    root: dict = {}
+    try:
+        for path, val in payload.value.items():
+            assign_path(root, parse_flat_path(str(path), payload.separator), val)
+    except ValueError as exc:
+        return error_response(400, f"Cannot unflatten: {exc}")
+    return FlattenResponse(result=root)
+
+
+@app.post("/paths")
+def paths(payload: ValueRequest):
+    if not isinstance(payload.value, (dict, list)):
+        return error_response(400, "value must be a JSON object or array")
+    out: List[str] = []
+    collect_paths(payload.value, "", out)
+    return PathsResponse(paths=out, count=len(out))

@@ -1,9 +1,9 @@
 # json-tools-api
 
 Everyday JSON utilities over HTTP: validate, pretty-print, minify,
-recursively diff two values, and generate a TypeScript interface or a
-Python dataclass from an example value. Deterministic — no LLM, no API
-key.
+recursively diff two values, generate a TypeScript interface or a
+Python dataclass from an example value, flatten/unflatten nested
+values, and list every key path. Deterministic — no LLM, no API key.
 
 Built with FastAPI. The only runtime dependencies are `fastapi` and
 `uvicorn`.
@@ -27,6 +27,9 @@ uvicorn app:app --port 8000
 | POST   | `/to-typescript`| TypeScript interface from an example value   |
 | POST   | `/to-python`    | Python dataclass from an example value       |
 | POST   | `/diff`         | Recursive path-by-path diff of two values    |
+| POST   | `/flatten`      | Flatten a nested value into one-level paths  |
+| POST   | `/unflatten`    | Rebuild a nested value from flattened paths  |
+| POST   | `/paths`        | List every key path in a value               |
 
 All errors use a consistent shape: `{"error": "..."}`.
 CORS is wide open — this is a developer tool.
@@ -120,6 +123,40 @@ curl -X POST http://localhost:8000/diff \
 Paths use dot notation for objects (`address.city`) and brackets for
 arrays (`items[1]`). Added keys report `before: null`, removed keys
 report `after: null`. Identical values return `count: 0`.
+
+### Flatten, unflatten, paths
+
+```bash
+curl -X POST http://localhost:8000/flatten \
+  -H 'Content-Type: application/json' \
+  -d '{"value": {"name": "Yoga", "tags": ["a", "b"], "address": {"city": "Bandung", "zip": "40115"}}}'
+```
+
+```json
+{"result": {"name": "Yoga", "tags[0]": "a", "tags[1]": "b", "address.city": "Bandung", "address.zip": "40115"}}
+```
+
+`POST /unflatten` with exactly that flat object returns the original
+nested value — flatten/unflatten round-trip losslessly (empty objects
+and arrays are kept as leaf values). Both accept an optional
+single-character `separator` (default `.`).
+
+```bash
+curl -X POST http://localhost:8000/paths \
+  -H 'Content-Type: application/json' \
+  -d '{"value": {"name": "Yoga", "tags": ["a", "b"], "address": {"city": "Bandung", "zip": "40115"}}}'
+```
+
+```json
+{"paths": ["name", "tags", "tags[0]", "tags[1]", "address", "address.city", "address.zip"], "count": 7}
+```
+
+## Tests
+
+```bash
+pip install pytest httpx
+pytest
+```
 
 ## License
 
